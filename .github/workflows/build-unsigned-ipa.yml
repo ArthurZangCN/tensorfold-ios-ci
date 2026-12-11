@@ -1,0 +1,152 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      APP_REPO: ThinkOffApp/tensorfold-iphone
+      APP_REF: main
+      ENGINE_REPO: ThinkOffApp/TensorFold
+      ENGINE_COMMIT: 6b52e30ced0aa81a77e2ed906faf897503be2e73
+      ZIG_VERSION: "0.17.0"
+    steps:
+      - name: Checkout this CI repo
+        uses: actions/checkout@v4
+
+      - name: Checkout app
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ env.APP_REF }}
+          path: app
+
+      - name: Checkout engine (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ENGINE_REPO }}
+          ref: ${{ env.ENGINE_COMMIT }}
+          path: engine
+
+      - name: Record pins
+        run: |
+          echo "APP_SHA=$(git -C app rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "ENGINE_SHA=$(git -C engine rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "app=$(git -C app rev-parse HEAD)"
+          echo "engine=$(git -C engine rev-parse HEAD)"
+          uname -m
+          sw_vers
+          xcodebuild -version
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Download Zig ${{ env.ZIG_VERSION }}
+        run: |
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            arm64|aarch64) ZIG_ARCH=aarch64 ;;
+            x86_64) ZIG_ARCH=x86_64 ;;
+            *) echo "unsupported arch: $ARCH"; exit 1 ;;
+          esac
+          URL="https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-macos-${ZIG_VERSION}.tar.xz"
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o /tmp/zig.tar.xz
+          mkdir -p "$HOME/zig"
+          tar -xJf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+          "$HOME/zig/zig" version
+
+      - name: Build iOS engine static library
+        working-directory: engine
+        run: |
+          set -euxo pipefail
+          ZIG="$HOME/zig/zig"
+          LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
+          echo "LIB=$LIB"
+          tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
+          "$ZIG" build qwen4-app-lib -Dios-zig-lib=/tmp/zig-lib-ios
+          ls -la zig-out/ios/
+          test -f zig-out/ios/libtfqwen4.a
+          test -f zig-out/ios/tfqwen4.h
+
+      - name: Stage engine into app vendor/ios
+        run: |
+          set -euxo pipefail
+          mkdir -p app/vendor/ios
+          cp engine/zig-out/ios/libtfqwen4.a app/vendor/ios/
+          cp engine/zig-out/ios/tfqwen4.h app/vendor/ios/
+          # Header may also live at tools/ios; prefer zig-out copy if present
+          ls -la app/vendor/ios/
+
+      - name: Generate Xcode project and build unsigned app
+        working-directory: app
+        run: |
+          set -euxo pipefail
+          xcodegen generate
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT/dd"
+          xcodebuild \
+            -project TensorFold.xcodeproj \
+            -scheme TensorFold \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$OUT/dd" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.thinkoff.tfqwen4test \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+          APP_SRC="$OUT/dd/Build/Products/Release-iphoneos/TensorFold.app"
+          test -d "$APP_SRC"
+          ditto "$APP_SRC" "$OUT/TensorFold.app"
+          ls -la "$OUT/TensorFold.app"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euxo pipefail
+          OUT="$GITHUB_WORKSPACE/out"
+          STAGE="$OUT/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          ditto "$OUT/TensorFold.app" "$STAGE/Payload/TensorFold.app"
+          (
+            cd "$STAGE"
+            zip -qry "$OUT/TensorFold-unsigned.ipa" Payload
+          )
+          ls -lh "$OUT/TensorFold-unsigned.ipa"
+          file "$OUT/TensorFold-unsigned.ipa"
+          unzip -l "$OUT/TensorFold-unsigned.ipa" | head -40
+          shasum -a 256 "$OUT/TensorFold-unsigned.ipa" | tee "$OUT/TensorFold-unsigned.ipa.sha256"
+          cat > "$OUT/build-info.txt" <<INFO
+          app_repo=$APP_REPO
+          app_ref=$APP_REF
+          app_sha=$APP_SHA
+          engine_repo=$ENGINE_REPO
+          engine_commit=$ENGINE_COMMIT
+          engine_sha=$ENGINE_SHA
+          zig=$ZIG_VERSION
+          runner=$(uname -m)
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          INFO
+          cat "$OUT/build-info.txt"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TensorFold-unsigned-ipa
+          path: |
+            out/TensorFold-unsigned.ipa
+            out/TensorFold-unsigned.ipa.sha256
+            out/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
